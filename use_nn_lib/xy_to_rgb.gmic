@@ -183,4 +183,4 @@ xy_to_rgb : check "${1=5e-3}>0 && isvarname('${2=swish}') && isint(${3=2},0) && 
     if !{*}" || "{*,-ESC}" || "{*,-Q} break fi # Exit
     if {*,-SPACE} do wait -1 while !{*,-SPACE} fi # Pause
   }
-  rm
+  e "" rm
