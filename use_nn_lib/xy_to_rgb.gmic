@@ -176,8 +176,11 @@ xy_to_rgb : check "${1=5e-3}>0 && isvarname('${2=swish}') && isint(${3=2},0) && 
       rm. refresh_view=0
     fi
 
-    if {*,b}" || "{*1,b} # Add gaussian noise to network weights when mouse button is clicked
+    if {*,b} # Add gaussian noise to network weights when mouse button is clicked
       noise[$col_FC0-$col_OUT] 0.005
       p_best_loss=inf
     fi
+    if !{*}" || "{*,-ESC}" || "{*,-Q} break fi # Exit
+    if {*,-SPACE} do wait -1 while !{*,-SPACE} fi # Pause
   }
+  rm
