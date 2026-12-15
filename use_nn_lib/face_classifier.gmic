@@ -1,0 +1,221 @@
+#!/usr/bin/env gmic
+#
+#  File        : face_classifier.gmic
+#                ( G'MIC command file )
+#
+#  Description : Train 50k-parameter CNN for face classification,
+#                using the G'MIC's `nn_lib` library.
+#
+#  Copyright   : David Tschumperlé
+#                ( https://tschumperle.users.greyc.fr/ )
+#
+#  License     : This file is licensed under
+#
+#                CeCILL v2.1
+#                The CeCILL license is compatible with the GNU GPL.
+#                ( http://cecill.info/licences/Licence_CeCILL_V2.1-en.html )
+#
+#  This software is governed either by the CeCILL license
+#  under French law and abiding by the rules of distribution of free software.
+#  You can  use, modify and or redistribute the software under the terms of
+#  the CeCILL license as circulated by CEA, CNRS and INRIA
+#  at the following URL: "http://cecill.info".
+#
+#  As a counterpart to the access to the source code and  rights to copy,
+#  modify and redistribute granted by the license, users are provided only
+#  with a limited warranty  and the software's author,  the holder of the
+#  economic rights,  and the successive licensors  have only  limited
+#  liability.
+#
+#  In this respect, the user's attention is drawn to the risks associated
+#  with loading,  using,  modifying and/or developing or reproducing the
+#  software by the user in light of its specific status of free software,
+#  that may mean  that it is complicated to manipulate,  and  that  also
+#  therefore means  that it is reserved for developers  and  experienced
+#  professionals having in-depth computer knowledge. Users are therefore
+#  encouraged to load and test the software's suitability as regards their
+#  requirements in conditions enabling the security of their systems and/or
+#  data to be ensured and,  more generally, to use and operate it in the
+#  same conditions as regards security.
+#
+#  The fact that you are presently reading this means that you have had
+#  knowledge of the CeCILL license and that you accept its terms.
+#
+
+# Entrypoint when run from CLI:
+v + face_classifier $*
+
+# $1: learning_rate
+face_classifier : check "${1=1e-3}>0"
+  use_vt100 n,b=$_vt100_n,$_vt100_b com0=${_vt100_c}[$0]$n
+  lr=$1
+
+  # Generate train and validation datasets (takes time, but only done once!).
+  e "- Generate train / validation dataset.\n"
+  createdir _face_classifier
+  nb_samples=5000
+  repeat $nb_samples {
+    filename=_face_classifier/img_$>.png
+    e "\r    > "{1+$>}/$nb_samples
+    if !isfile('$filename')
+      l[] { if $>%2 portrait 256 else lorem 256 fi o $filename rm }
+    fi
+  }
+  nb_samples_validation:=256
+  nb_samples_train:=$nb_samples-$nb_samples_validation
+  if $nb_samples_train%2 nb_samples_train-=1 fi
+
+  # Define network architecture (Lenet-like classifier).
+  e "- Build network architecture."
+  filename_model=_face_classifier/classifier.gmz
+  if isfile('$filename_model') $filename_model rm. fi
+
+  nn_init facecl
+  nn_input IN,64,64,1,3 # Input: 64x64 RGB image
+  nn_normalize NIN,.,xy,0 # 64x64x3
+
+  nn_conv2d C1a,.,16,3,1,1,1 nn_nl NL1a,.,leakyrelu # 62x62x16
+  nn_conv2d C1b,.,16,3,1,1,1 nn_nl NL1b,.,leakyrelu # 60x60x16
+  nn_maxpool2d MP1,.,2 # 30x30x16
+
+  nn_conv2d C2a,.,32,3,1,1,1 nn_nl NL2a,.,leakyrelu # 28x28x32
+  nn_conv2d C2b,.,32,3,1,1,1 nn_nl NL2b,.,leakyrelu # 26x26x32
+  nn_maxpool2d MP2,.,2 # 13x13x32
+
+  nn_conv2d C3a,.,48,3,1,1,1 nn_nl NL3a,.,leakyrelu # 11x11x64
+  nn_conv2d C3b,.,48,3,1,1,1 nn_nl NL3b,.,leakyrelu # 9x9x64
+  nn_maxpool2d MP3,.,3 # 3x3x64
+
+  nn_resize AVG,.,1,1,1,32,2 # 1x1x64
+  nn_dropout D,.,0.5
+  nn_fc OUT,.,1 # Logit output
+
+  nn_loss_sigmoid_bce LOSS,.,GT
+  nn_trainer T,.,adam,$lr
+  nn_print
+
+  # Generate validation set.
+  filename_validation=_face_classifier/validation.gmz
+  if isfile('$filename_validation') $filename_validation
+  else
+    l[] {
+      repeat $nb_samples_validation { _face_classifier/img_{$nb_samples_train+$>}.png }
+      _$0_calibrate a z
+    } => validation_img
+    o. $filename_validation
+  fi
+
+  # Train network.
+  0 => loss_history # Keep track of short/mid/long-term loss values
+
+  best_validation_accuracy=0
+  repeat inf {
+
+    # Build training batch.
+    l[] {
+      nb_samples_batch:=v(32,64)
+      0 => batch_label
+      repeat $nb_samples_batch {
+        ind:=v($nb_samples_train-1)
+        _face_classifier/img_$ind.png
+        eval "da_push(#0,$ind%2)"
+      }
+      da_freeze[0] y[0] z
+      _$0_calibrate[^0]
+      a[^0] z => batch_img
+    }
+
+    # Perform one training iteration.
+    1,1,{batch_label,d},1 => predicted_label
+    f[predicted_label] :${-nn_lib}"
+      IN = crop(#$batch_img,0,0,z,0,w#$batch_img,h#$batch_img,1,s#$batch_img);
+      GT = I(#$batch_label);"\
+      ${_facecl_training}\
+      ${_facecl_forward}\
+      ${_facecl_loss}\
+      ${_facecl_backward}\
+      ${_facecl_update}"
+      sigmoid(facecl_OUT)>=0.5"
+
+    # Add current loss values in loss history.
+    eval "L = crop(#$facecl_T,0,0,w#$facecl_T,1); da_push(#$loss_history,[ L[2],L[8],L[14],L[20] ])"
+
+    # Visualize performance on the 16 first train images.
+    if !($>%10)
+      slices[batch_img,batch_label,predicted_label] 0,15
+      b_labels={batch_label,^}
+      p_labels={predicted_label,^}
+      +l[batch_img] {
+        s z rs ${"fitscreen 128,128,10%"}
+        foreach {
+          b_label,p_label:=arg0($>,$b_labels),arg0($>,$p_labels)
+          if $b_label!=$p_label
+            100%,100%,1,3,[255,0,0] j.. .,0,0,0,0,0.35 rm.
+            col_frame=128,0,0 col_text=255,0,0
+          else
+            col_frame=255,255,255 col_text=0,255,0
+          fi
+          if $p_label p_label="Face" else p_label="No Face" fi
+          to "Prediction:",0,0,16
+          to $p_label,0,16,24,2,1,$col_text
+          frame xy,3,$col_frame
+        }
+        append_tiles 4,4
+      }
+      w. -1,-1,0,"[G'MIC] Face Classifier" rm.
+    fi
+    rm[batch_label,batch_img,predicted_label]
+
+    iter,lr,loss,best_loss={facecl_T,[i[0],i[1],i[14],i[15]]}
+    e $c$com0-\#$!" Iteration: "$iter" | LR: "{_$lr}" | Loss: "{_$loss}" | Best Loss: "{_$best_loss}".        " c=\r
+
+    # Plot loss decay.
+    if !$>" || "!($iter%5)
+      +da_freeze[loss_history] r. 1,200,1,100%,0,0,0,1
+      dg. ${"fitscreen 800,600,30%"},1,0,{$iter-[200,0]},0,0,"Iterations","Instant / Short / Mid / Long-Term Losses"
+      w1. -1,-1,0,"[G'MIC] Loss Plot"
+      rm.
+    fi
+
+    # Estimate classifier performance on validation set.
+    if !($>%25)
+      1,1,{validation_img,d},1,:${-nn_lib}"begin(nb_correct_labels = 0);
+        IN = crop(#$validation_img,0,0,z,0,w#$validation_img,h#$validation_img,1,s#$validation_img);
+        GT = [ z%2 ];"\
+        ${_facecl_forward}\
+        ${_facecl_loss}"
+        predicted_probability = sigmoid(facecl_OUT[0]);
+        predicted_label = (predicted_probability>0.5);
+        predicted_label==GT[0]?++nb_correct_labels;
+        end(
+          merge(nb_correct_labels,+);
+          set('validation_accuracy',100*nb_correct_labels/d);
+          set('validation_loss',facecl_LOSS);
+        )" rm.
+
+      if $validation_accuracy>$best_validation_accuracy
+        nn_save $filename_model # Save best version of the model so far
+        best_validation_accuracy=$validation_accuracy
+      fi
+
+      e $com0-\#$!$b" Validation | Loss: "{_$validation_loss}" | "\
+        "Accuracy: "{_$validation_accuracy}"% | "\
+        "Best Accuracy: "{_$best_validation_accuracy}"%."$n"\n\n"
+    fi
+  }
+
+# Apply random degradations to the input images and output them as 64x64 RGB images
+# (data augmentation).
+_face_classifier_calibrate :
+  foreach {
+    if v shrink xy,{int(u(20))} else expand xy,{int(u(80))},3 fi
+    rotate {u(-15,15)},1,3,50%,50%
+    shift {int([u(-40,40),u(-40,40)])},0,0,1,0
+    b {u(3)}
+    noise {u(100)}
+    c 0,255
+    if v mirror. x fi
+    if u<0.7 balance_gamma. {u(80,176)} fi
+    if u<0.5 apply_gamma. {u(0.2,2)} fi
+    rs 64
+  }

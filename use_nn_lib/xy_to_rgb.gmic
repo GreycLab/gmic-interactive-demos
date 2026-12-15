@@ -148,7 +148,7 @@ xy_to_rgb : check "${1=5e-3}>0 && isvarname('${2=swish}') && isint(${3=2},0) && 
     e \r$com0-\#$!" Iteration: "$iter" | LR: "{_$lr}" | Loss: "{_$loss}" | Best Loss: "{_$best_loss}".        "
 
     # Add current loss values in loss history.
-    eval "L = crop(#$col_T,0,0,w#$col_T,1); da_push(#$loss_history,[L[2],L[8],L[14],L[20]])"
+    eval "L = crop(#$col_T,0,0,w#$col_T,1); da_push(#$loss_history,[ L[2],L[8],L[14],L[20] ])"
 
     # Display full reconstruction from time to time (when loss improves, or every 100 iterations).
     if !$>" || "!($iter%100)" || "($loss<$p_best_loss*99%" && "!($iter%10))
@@ -164,8 +164,8 @@ xy_to_rgb : check "${1=5e-3}>0 && isvarname('${2=swish}') && isint(${3=2},0) && 
     # Plot loss decay.
     if !$>" || "!($iter%5)" || "$refresh_view
       +da_freeze[loss_history] r. 1,200,1,100%,0,0,0,1
-      +dg. {plot,[w,h]},1,0,{$iter-[200,0]},0,0,"Iterations","Instant / Short / Mid / Long-Term Losses"
-      j[plot] . rm[-2,-1]
+      dg. {plot,[w,h]},1,0,{$iter-[200,0]},0,0,"Iterations","Instant / Short / Mid / Long-Term Losses"
+      j[plot] . rm.
       refresh_view=1
     fi
 
