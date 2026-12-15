@@ -84,8 +84,6 @@ face_classifier : check "${1=1e-3}>0"
 
   nn_conv2d C3a,.,48,3,1,1,1 nn_nl NL3a,.,leakyrelu # 11x11x64
   nn_conv2d C3b,.,48,3,1,1,1 nn_nl NL3b,.,leakyrelu # 9x9x64
-  nn_maxpool2d MP3,.,3 # 3x3x64
-
   nn_resize AVG,.,1,1,1,32,2 # 1x1x64
   nn_dropout D,.,0.5
   nn_fc OUT,.,1 # Logit output
