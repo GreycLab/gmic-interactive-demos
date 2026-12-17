@@ -1,0 +1,256 @@
+#!/usr/bin/env gmic
+#
+#  File        : flow_matching2d.gmic
+#                ( G'MIC command file )
+#
+#  Description : 2D Flow Matching demo (Gaussian distribution -> 2D double spiral distribution),
+#                using the G'MIC's `nn_lib` library.
+#
+#  Copyright   : David Tschumperlé
+#                ( https://tschumperle.users.greyc.fr/ )
+#
+#  License     : This file is licensed under
+#
+#                CeCILL v2.1
+#                The CeCILL license is compatible with the GNU GPL.
+#                ( http://cecill.info/licences/Licence_CeCILL_V2.1-en.html )
+#
+#  This software is governed either by the CeCILL license
+#  under French law and abiding by the rules of distribution of free software.
+#  You can  use, modify and or redistribute the software under the terms of
+#  the CeCILL license as circulated by CEA, CNRS and INRIA
+#  at the following URL: "http://cecill.info".
+#
+#  As a counterpart to the access to the source code and  rights to copy,
+#  modify and redistribute granted by the license, users are provided only
+#  with a limited warranty  and the software's author,  the holder of the
+#  economic rights,  and the successive licensors  have only  limited
+#  liability.
+#
+#  In this respect, the user's attention is drawn to the risks associated
+#  with loading,  using,  modifying and/or developing or reproducing the
+#  software by the user in light of its specific status of free software,
+#  that may mean  that it is complicated to manipulate,  and  that  also
+#  therefore means  that it is reserved for developers  and  experienced
+#  professionals having in-depth computer knowledge. Users are therefore
+#  encouraged to load and test the software's suitability as regards their
+#  requirements in conditions enabling the security of their systems and/or
+#  data to be ensured and,  more generally, to use and operate it in the
+#  same conditions as regards security.
+#
+#  The fact that you are presently reading this means that you have had
+#  knowledge of the CeCILL license and that you accept its terms.
+#
+
+# Entrypoint when run from CLI:
+v + flow_matching2d $*
+
+#@cli flow_matching2d : _batch_size>=16,_vis_every>=10,_nb_samples>=500,_nb_ode_steps>=10
+#@cli : 2D Flow Matching demo (Gaussian -> 2D double spiral) using nn_lib.
+#@cli : Default values: 'batch_size=512', 'vis_every=10', 'nb_samples=6000' and 'nb_ode_steps=40'.
+flow_matching2d : skip "${1=512},${2=30},${3=6000},${4=20}"
+  batch_size,vis_every,nb_samples,nb_ode_steps=${1-4}
+
+  # 1. Define a residual MLP predicting the velocity field v(x,t).
+  # Input: [x,y,t - 0.5,sin/cos harmonics of t] (10 channels).
+  # Output: [vx,vy] (2 channels, linear output layer with no activation).
+  nn_init flow2d
+  nn_input IN,1,1,1,10
+  nn_fc H0,IN,64
+  repeat 3 {
+    nn_nl R_NLA$>,H$>,swish
+    nn_fc R_FCA$>,.,64,3,0,3
+    nn_nl R_NLB$>,.,swish
+    nn_fc R_FCB$>,.,64,3,0,4
+    nn_add H{$>+1},H$>,R_FCB$>
+  }
+  nn_nl H_END,H3,swish
+  nn_fc OUT,.,2,3,0,4
+  nn_loss_mse LOSS,OUT,TRUTH
+  nn_trainer T,LOSS,adam,"1e-3,0.9,0.999,1e-4,0,5",adaptive,"0.01,100,400,4,0.5"
+  nn_print
+
+  # Reset thread-local d#layer accumulators between samples when batch_size > nb_threads.
+  reset_d="dIN*=0;"
+  repeat narg($_flow2d_layer_names)-1 {
+    ltype=${arg0\ $>,$_flow2d_layer_types}
+    lname=${arg0\ $>,$_flow2d_layer_names}
+    if !isin('$ltype','loss_mse','trainer')
+      reset_d.="dflow2d_"$lname"*=0;"
+    fi
+  }
+
+  # Pre-build training math expression once before the loop.
+  step_in="
+    x0 = [g,g];
+    sgn = u<0.5?-1:1;
+    s = sqrt(u);
+    theta = 0.5*pi + 2.5*pi*s;
+    rad = 0.15 + 1.55*s;
+    x1 = [sgn*rad*cos(theta) + 0.04*g,sgn*rad*sin(theta) + 0.04*g];
+    t = u;
+    xt = lerp(x0,x1,t);
+    px = xt[0];
+    py = xt[1];
+    IN = [
+      px,py,t - 0.5,
+      sin(2*pi*t),cos(2*pi*t),
+      sin(4*pi*t),cos(4*pi*t),
+      sin(8*pi*t),cos(8*pi*t),
+      sin(16*pi*t)
+    ];
+    TRUTH = x1 - x0;"
+  p1=$_nn_lib$step_in$_flow2d_training$_flow2d_forward
+  p2=$_flow2d_loss$_flow2d_backward$reset_d$_flow2d_update
+  train_expr=$p1$p2
+
+  # 2. Prepare 3x2 histograms + full-width loss row, target, and t=0 Gaussian cloud.
+  hist_w,hist_h,loss_h,coord_range=260,260,160,2.4
+  row1_y,row2_y,row3_y:=36,36+$hist_h,36+$hist_h*2
+  col1_x,col2_x:=$hist_w,$hist_w*2
+  canvas_w,canvas_h:=$hist_w*3,$hist_h*2+36+$loss_h
+  max_cx:=$canvas_w-1
+  loss_lbl_y:=$loss_h-20
+
+  $nb_samples,1,1,2,"
+    sgn = u<0.5?-1:1;
+    s = sqrt(u);
+    theta = 0.5*pi + 2.5*pi*s;
+    rad = 0.15 + 1.55*s;
+    [sgn*rad*cos(theta) + 0.04*g,sgn*rad*sin(theta) + 0.04*g]" => target_pts
+  +_fm2d_render_hist[target_pts] $hist_w,$hist_h,$coord_range,"Target (Ground Truth)" => target_vis
+  rm[target_pts]
+
+  $nb_samples,1,1,2,g => z0_pts
+  +_fm2d_render_hist[z0_pts] $hist_w,$hist_h,$coord_range,"t = 0" => vis_t0
+
+  $canvas_w,$canvas_h,1,3,22 => canvas
+  w[canvas] -1,-1,0,"Flow Matching 2D - G'MIC nn_lib"
+
+  # 3. Continuous training loop + periodic snapshots at t = 0, 0.5, 0.75, 0.9, 1.
+  dt:=1/$nb_ode_steps
+  s1:=max(1,round(0.5*$nb_ode_steps))
+  s2:=max($s1+1,round(0.75*$nb_ode_steps))
+  s3:=max($s2+1,round(0.9*$nb_ode_steps))
+  s4=$nb_ode_steps
+  max_loss_hist=3000
+  iter,frame_id=0,0
+
+  do
+    v -
+
+    # Training step (mini-batch parallelized along the z axis).
+    1,1,$batch_size,1,:$train_expr rm.
+
+    smooth_loss={flow2d_T,i[20]}
+    cur_lr={flow2d_T,i[1]}
+
+    if !isint($loss_hist) 1,1,1,1,$smooth_loss => loss_hist
+    else
+      1,1,1,1,$smooth_loss a[loss_hist,-1] x => loss_hist
+      if {loss_hist,w}>$max_loss_hist z[loss_hist] 1,$max_loss_hist fi
+    fi
+
+    do_vis:=!($iter%$vis_every)
+    win_ok:={*}&&!{*,ESC}&&!{*,Q}
+
+    if $do_vis&&$win_ok
+      iter1:=$iter+1
+      v 0
+      e "\rIter: "$iter1" | Smooth Loss: "{_$smooth_loss}" | LR: "{_$cur_lr}"     "
+      v -
+
+      # Integrate learned ODE via Euler method and snapshot at t = 0.5, 0.75, 0.9, 1.
+      [z0_pts] => pts
+      repeat $nb_ode_steps {
+        step:=$>+1
+        t_step:=$>/$nb_ode_steps
+        ode_in="
+          px = i0;
+          py = i1;
+          t = "$t_step";
+          IN = [
+            px,py,t - 0.5,
+            sin(2*pi*t),cos(2*pi*t),
+            sin(4*pi*t),cos(4*pi*t),
+            sin(8*pi*t),cos(8*pi*t),
+            sin(16*pi*t)
+          ];"
+        ode_expr=":"$_nn_lib$ode_in${_flow2d_forward}"I(x,0,0) = I + "$dt"*flow2d_OUT;"
+        eval[pts] $ode_expr
+        if $step==$s1
+          +_fm2d_render_hist[pts] $hist_w,$hist_h,$coord_range,"t = 0.5" => vis_t1
+        fi
+        if $step==$s2
+          +_fm2d_render_hist[pts] $hist_w,$hist_h,$coord_range,"t = 0.75" => vis_t2
+        fi
+        if $step==$s3
+          +_fm2d_render_hist[pts] $hist_w,$hist_h,$coord_range,"t = 0.9" => vis_t3
+        fi
+        if $step==$s4
+          +_fm2d_render_hist[pts] $hist_w,$hist_h,$coord_range,"t = 1" => vis_t4
+        fi
+      }
+      rm[pts]
+
+      $canvas_w,$loss_h,1,3,255 => loss_vis
+      t[loss_vis] "Loss (smooth): "{_$smooth_loss},8,6,14,1,20,20,30
+      if isint($loss_hist)&&{loss_hist,w}>1
+        graph[loss_vis] [loss_hist],1,0,0,0,1,200,50,25
+        lmin,lmax={loss_hist,[im,iM]}
+        t[loss_vis] "Range (last "{loss_hist,w}" iters): ["{_$lmin}" .. "{_$lmax}"]",8,$loss_lbl_y,12,1,95,95,110
+      fi
+
+      f[canvas] 22
+      j[canvas] [vis_t0],0,$row1_y
+      j[canvas] [vis_t1],$col1_x,$row1_y
+      j[canvas] [vis_t2],$col2_x,$row1_y
+      j[canvas] [vis_t3],0,$row2_y
+      j[canvas] [vis_t4],$col1_x,$row2_y
+      j[canvas] [target_vis],$col2_x,$row2_y
+      j[canvas] [loss_vis],0,$row3_y
+      line[canvas] 0,$row1_y,$max_cx,$row1_y,0.4,70,70,90
+      line[canvas] 0,$row2_y,$max_cx,$row2_y,0.4,70,70,90
+      line[canvas] 0,$row3_y,$max_cx,$row3_y,0.4,70,70,90
+      line[canvas] $col1_x,$row1_y,$col1_x,$row3_y,0.4,70,70,90
+      line[canvas] $col2_x,$row1_y,$col2_x,$row3_y,0.4,70,70,90
+      hdr="Iter: "{_$iter1}"  |  Loss: "{_$smooth_loss}"  |  LR: "{_$cur_lr}
+      t[canvas] $hdr,10,10,15,1,235,235,245
+      rm[vis_t1,vis_t2,vis_t3,vis_t4,loss_vis]
+
+      w[canvas] -1,-1,0
+      frame_id+=1
+      wait 1
+    fi
+
+    iter+=1
+  while $win_ok
+
+  v 0 e "\nTraining finished." v -
+
+#@cli _fm2d_render_hist : hist_w>0,hist_h>0,coord_range>0,"title"
+#@cli : Render a 2D colorized density histogram from [0] (points).
+_fm2d_render_hist : check "$#==4"
+  hist_w,hist_h,coord_range,title=$1,$2,$3,"$4"
+  half_w,half_h:=int($hist_w/2),int($hist_h/2)
+  max_x,max_y:=$hist_w-1,$hist_h-1
+  $hist_w,$hist_h,1,1 => hist_buf
+  eval "for (k = 0, k<w#0, ++k,
+    px = round((i(#0,k,0,0,0) + "$coord_range")/(2*"$coord_range")*(w#1 - 1));
+    py = round((1 - (i(#0,k,0,0,1) + "$coord_range")/(2*"$coord_range"))*(h#1 - 1));
+    inrange(px,0,w#1 - 1)&&inrange(py,0,h#1 - 1)?i(#1,px,py)+=1;
+  )"
+  f[1] "log(1 + 4*i)"
+  b[1] 0.85
+  n[1] 0,255 round[1]
+  256,1,1,3,"
+    t = x/255;
+    t<0.33?lerp([10,12,28],[75,28,135],t/0.33):
+    t<0.66?lerp([75,28,135],[235,95,35],(t - 0.33)/0.33):
+    lerp([235,95,35],[255,250,200],(t - 0.66)/0.34)" => lut
+  map[1] [2]
+  rm[2]
+  line[1] 0,$half_h,$max_x,$half_h,0.25,180,180,210
+  line[1] $half_w,0,$half_w,$max_y,0.25,180,180,210
+  t[1] $title,8,6,14,1,240,240,240
+  k[1]
