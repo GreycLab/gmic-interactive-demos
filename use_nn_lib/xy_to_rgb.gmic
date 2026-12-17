@@ -155,7 +155,7 @@ xy_to_rgb : check "${1=5e-3}>0 && isvarname('${2=swish}') && isint(${3=2},0) && 
       f[reconstruction] :${-nn_lib}${encode_xy}" # Estimate RGB color from each (x,y)
         IN = encode_xy(x,y);
         TRUTH = I/255;
-        "${_col_forward}${_col_loss}" # Estimate corresponding RGB
+        "${_col_forward}" # Estimate corresponding RGB
         cut(255*col_OUT,0,255)"
       refresh_view=1
       p_best_loss=$best_loss
